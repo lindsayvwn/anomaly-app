@@ -19,6 +19,20 @@ def load_stream():
     return pd.read_csv('new_transactions.csv')
 
 
+@st.cache_data
+def load_reference():
+    """Typical ranges from past transactions, used only to explain flags."""
+    h = pd.read_csv('history.csv')
+    ratio = h['amount'] / h['customer_typical_amount']
+    return {
+        'ratio_high': ratio.quantile(0.95),
+        'amount_high': h['amount'].quantile(0.95),
+        'last_hour_high': h['transactions_last_hour'].quantile(0.95),
+        'gap_low': h['minutes_since_previous'].quantile(0.05),
+        'age_low': h['account_age_days'].quantile(0.05),
+    }
+
+
 bundle = load_bundle()
 model = bundle['model']
 history_scores = bundle['history_scores']
@@ -35,6 +49,24 @@ def score(amount, typical, last_hour, gap, age):
         'log_age': np.log1p(age),
     }])[features]
     return -model.score_samples(row)[0]
+
+
+def reasons(amount, typical, last_hour, gap, age):
+    """Plain-language reasons a transaction looks unusual, compared with history.
+    This only explains the flag; it does not change the score or the cutoff."""
+    ref = load_reference()
+    out = []
+    if amount / typical >= ref['ratio_high']:
+        out.append(f"{amount / typical:.1f}x the customer's typical amount")
+    if amount >= ref['amount_high']:
+        out.append(f"large amount (${amount:,.0f})")
+    if last_hour >= ref['last_hour_high']:
+        out.append(f"{last_hour:.0f} transactions in the last hour")
+    if gap <= ref['gap_low']:
+        out.append(f"only {gap:.1f} min since previous transaction")
+    if age <= ref['age_low']:
+        out.append(f"new account ({age:.0f} days old)")
+    return '; '.join(out) if out else 'unusual combination of values (no single one stands out)'
 
 
 # ---- sidebar: the review budget ----
@@ -68,6 +100,7 @@ with tab1:
             st.success(f'OK  (score {s:.3f}, cutoff {cutoff:.3f})')
         share = (history_scores < s).mean() * 100
         st.write(f'This is more unusual than {share:.0f}% of past transactions.')
+        st.write('**Why:** ' + reasons(amount, typical, last_hour, gap, age))
 
 # ---- tab 2: transactions arriving one by one ----
 with tab2:
@@ -80,7 +113,7 @@ with tab2:
         stream = load_stream()
         box = st.empty()
         counts = st.empty()
-        st.subheader('Sent to review')
+        st.subheader('Sent to review (largest amounts first)')
         table = st.empty()
         flagged = []
 
@@ -93,9 +126,15 @@ with tab2:
                 flagged.append({'id': r['transaction_id'], 'amount': r['amount'],
                                 'typical': r['customer_typical_amount'],
                                 'last_hour': r['transactions_last_hour'],
-                                'score': round(s, 3)})
-                # only resend the table when it actually changes
-                table.dataframe(pd.DataFrame(flagged), hide_index=True)
+                                'score': round(s, 3),
+                                'why flagged': reasons(r['amount'], r['customer_typical_amount'],
+                                                       r['transactions_last_hour'],
+                                                       r['minutes_since_previous'],
+                                                       r['account_age_days'])})
+                # only resend the table when it actually changes;
+                # biggest dollar amounts on top so reviewers see the costliest first
+                table.dataframe(pd.DataFrame(flagged).sort_values('amount', ascending=False),
+                                hide_index=True)
                 box.error(msg + '  ->  REVIEW')
             else:
                 box.info(msg + '  ->  ok')
@@ -104,6 +143,8 @@ with tab2:
             time.sleep(pause)
 
         st.success(f'Done. {len(flagged)} transactions were sent to review.')
+        if flagged:
+            st.write(f"Dollars sent to review: **${sum(f['amount'] for f in flagged):,.2f}**")
 
         # if the file has an answer key, check how we did
         if 'needs_review' in stream.columns:
