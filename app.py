@@ -1,4 +1,6 @@
+import os
 import time
+from datetime import datetime, timezone
 import joblib
 import numpy as np
 import pandas as pd
@@ -131,12 +133,140 @@ st.title('Transaction Monitor')
 st.write('Each new transaction is scored by Isolation Forest. '
          'If the score is above the cutoff, it goes to review.')
 
-pct = st.sidebar.slider('Send this share of transactions to review (%)', 1, 10, 4)
+# The approved review share. Any change needs a written reason and is logged,
+# so every review can be traced back to the threshold in force and why it was chosen.
+APPROVED_PCT = 4
+LOG_FILE = 'threshold_log.csv'
+LOG_COLUMNS = ['time_utc', 'old_pct', 'new_pct', 'changed_by', 'reason']
+
+
+def read_log():
+    if not os.path.exists(LOG_FILE):
+        return pd.DataFrame(columns=LOG_COLUMNS)
+    try:
+        return pd.read_csv(LOG_FILE)
+    except Exception:
+        return None
+
+
+def write_log(entry):
+    """Append one change to the log. Returns False if it could not be saved."""
+    try:
+        pd.DataFrame([entry], columns=LOG_COLUMNS).to_csv(
+            LOG_FILE, mode='a', index=False, header=not os.path.exists(LOG_FILE))
+        return True
+    except Exception:
+        return False
+
+
+@st.cache_data
+def threshold_evidence():
+    """How each review share would have performed on the labeled transactions.
+    Uses the same score() and cutoff formula as the app. Returns None if there
+    are no usable labels, so the app can say the threshold is unvalidated."""
+    try:
+        d = pd.read_csv('new_transactions.csv')
+    except Exception:
+        return None
+    if 'needs_review' not in d.columns or any(c not in d.columns for c in REQUIRED_COLUMNS):
+        return None
+    rows = []
+    for _, r in d.iterrows():
+        vals = [to_number(r[c]) for c in REQUIRED_COLUMNS[1:]]
+        label = to_number(r['needs_review'])
+        if data_problem(*vals) or label not in (0, 1):
+            continue
+        rows.append((score(*vals), vals[0], label))
+    if not rows:
+        return None
+    scores, amounts, labels = (np.array(x) for x in zip(*rows))
+    total_bad = labels.sum()
+    if total_bad == 0:
+        return None
+    out = []
+    for p in range(1, 11):
+        c = np.percentile(history_scores, 100 - p)
+        flag = scores > c
+        caught = int((flag & (labels == 1)).sum())
+        out.append({'review %': p,
+                    'sent to review': int(flag.sum()),
+                    'needed review, caught': caught,
+                    'share of flags that needed review': f'{caught / max(flag.sum(), 1):.0%}',
+                    'share of problem transactions caught': f'{caught / total_bad:.0%}',
+                    'missed $': round(float(amounts[~flag & (labels == 1)].sum()), 2)})
+    return pd.DataFrame(out), len(rows), int(total_bad)
+
+
+if 'applied_pct' not in st.session_state:
+    st.session_state.applied_pct = APPROVED_PCT
+
+st.sidebar.subheader('Review threshold')
+proposed = st.sidebar.slider('Send this share of transactions to review (%)', 1, 10,
+                             st.session_state.applied_pct)
+if proposed != st.session_state.applied_pct:
+    st.sidebar.warning(f'Not applied yet. Reviews still use '
+                       f'**{st.session_state.applied_pct}%**. To change the threshold, '
+                       'enter your name and the reason, then press Apply. '
+                       'The change is logged.')
+    who = st.sidebar.text_input('Your name')
+    why = st.sidebar.text_area('Reason for the change (e.g. evidence or approval)')
+    if st.sidebar.button('Apply change'):
+        if len(who.strip()) < 2 or len(why.strip()) < 10:
+            st.sidebar.error('Not applied: a name and a reason of at least 10 characters '
+                             'are required, so the change can be explained later.')
+        else:
+            entry = {'time_utc': datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S'),
+                     'old_pct': st.session_state.applied_pct, 'new_pct': proposed,
+                     'changed_by': who.strip(), 'reason': why.strip()}
+            if write_log(entry):
+                st.session_state.applied_pct = proposed
+                st.rerun()
+            else:
+                st.sidebar.error('Not applied: the change could not be written to the log, '
+                                 'and an unlogged change cannot be defended later. '
+                                 'Ask the app owner to check that the app can write '
+                                 f'{LOG_FILE}, then try again.')
+
+pct = st.session_state.applied_pct
 cutoff = np.percentile(history_scores, 100 - pct)
-st.sidebar.write(f'Score cutoff: **{cutoff:.3f}**')
+st.sidebar.write(f'In use: **{pct}%** (score cutoff **{cutoff:.3f}**)')
+if pct != APPROVED_PCT:
+    st.sidebar.caption(f'This differs from the approved default of {APPROVED_PCT}%. '
+                       'See the change log below for the reason.')
 st.sidebar.caption('The cutoff is set from past transactions: '
                    'a transaction scoring above it is more unusual than the top '
                    f'{pct}% of history.')
+
+with st.sidebar.expander('Why this threshold? (evidence)'):
+    ev = threshold_evidence()
+    if ev is None:
+        st.warning('No labeled transactions are available, so this threshold has not been '
+                   'checked against known outcomes. Treat it as unvalidated, and do not '
+                   'change it until labeled data (a needs_review column) is available.')
+    else:
+        table_ev, n_rows, n_bad = ev
+        row = table_ev[table_ev['review %'] == pct].iloc[0]
+        st.write(f"On {n_rows} labeled transactions ({n_bad} needed review), {pct}% sends "
+                 f"{row['sent to review']} to review and catches "
+                 f"{row['share of problem transactions caught']} of the problem "
+                 f"transactions; {row['share of flags that needed review']} of flags "
+                 f"needed review. ${row['missed $']:,.2f} of problem transactions "
+                 "would be missed.")
+        st.dataframe(table_ev, hide_index=True)
+
+with st.sidebar.expander('Threshold change log'):
+    st.caption('Limitation: this log is saved to a file, which Streamlit Cloud resets '
+               'when the app restarts, so it is not a permanent record. The name field is '
+               'also not a verified login. In production, the log would be stored in a '
+               'database and each change tied to a signed-in user.')
+    log = read_log()
+    if log is None:
+        st.warning(f'The change log ({LOG_FILE}) could not be read, so past changes '
+                   'cannot be shown. Ask the app owner to check the file.')
+    elif log.empty:
+        st.write(f'No changes. The approved default of {APPROVED_PCT}% is in use.')
+    else:
+        st.dataframe(log, hide_index=True)
 
 tab1, tab2 = st.tabs(['Check one transaction', 'Live stream'])
 
