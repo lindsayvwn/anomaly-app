@@ -7,7 +7,19 @@ import streamlit as st
 st.set_page_config(page_title='Transaction Monitor', layout='wide')
 
 # ---- load the trained model (made in the Colab notebook) ----
-bundle = joblib.load('model.joblib')
+# Cached so the model is loaded once per server and shared by every visitor,
+# instead of being reloaded on every rerun.
+@st.cache_resource
+def load_bundle():
+    return joblib.load('model.joblib')
+
+
+@st.cache_data
+def load_stream():
+    return pd.read_csv('new_transactions.csv')
+
+
+bundle = load_bundle()
 model = bundle['model']
 history_scores = bundle['history_scores']
 features = bundle['features']
@@ -65,7 +77,7 @@ with tab2:
     pause = {'Slow': 0.5, 'Medium': 0.15, 'Fast': 0.02}[speed]
 
     if st.button('Start the stream'):
-        stream = pd.read_csv('new_transactions.csv')
+        stream = load_stream()
         box = st.empty()
         counts = st.empty()
         st.subheader('Sent to review')
@@ -82,13 +94,13 @@ with tab2:
                                 'typical': r['customer_typical_amount'],
                                 'last_hour': r['transactions_last_hour'],
                                 'score': round(s, 3)})
+                # only resend the table when it actually changes
+                table.dataframe(pd.DataFrame(flagged), hide_index=True)
                 box.error(msg + '  ->  REVIEW')
             else:
                 box.info(msg + '  ->  ok')
             counts.write(f'Received **{i + 1}** of {len(stream)}.  '
                          f'Sent to review: **{len(flagged)}**')
-            if flagged:
-                table.dataframe(pd.DataFrame(flagged), hide_index=True)
             time.sleep(pause)
 
         st.success(f'Done. {len(flagged)} transactions were sent to review.')
